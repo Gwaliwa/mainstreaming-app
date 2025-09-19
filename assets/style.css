@@ -1,0 +1,37 @@
+
+:root{
+  --unicef-blue:#1CABE2;
+  --unicef-blue-dark:#1596c6;
+  --text:#0b2a3a;
+  --bg:#ffffff;
+}
+html, body, .main, .block-container{background:var(--bg); color:var(--text); font-family: Arial, Helvetica, sans-serif;}
+h1,h2,h3{color:var(--text); margin-top:0.2rem;}
+a{color:var(--unicef-blue);}
+.stButton>button{
+  background:var(--unicef-blue);
+  color:white;
+  border:none;
+  border-radius:10px;
+  padding:0.6rem 1rem;
+  font-weight:600;
+}
+.stButton>button:hover{background:var(--unicef-blue-dark);}
+.header-bar{
+  display:flex; align-items:center; gap:1rem; border-bottom:3px solid var(--unicef-blue); padding:0.6rem 0 0.8rem 0; margin-bottom:1rem;
+}
+.header-logo{
+  width:200px; height:auto; object-fit:contain; filter: drop-shadow(0 2px 4px rgba(0,0,0,0.1));
+}
+.header-title{display:flex; flex-direction:column;}
+.header-title .title{font-size:1.8rem; font-weight:800; letter-spacing:0.3px;}
+.header-title .subtitle{font-size:0.95rem; opacity:0.85;}
+.info-note{background:#f4fbff; border:1px solid #cfefff; padding:0.75rem; border-radius:10px; margin:0.5rem 0;}
+.section-card{
+  border:1px solid #e6f3fb; border-left:6px solid var(--unicef-blue);
+  padding:1rem; border-radius:12px; background:#fcfeff; margin-bottom:1rem;
+}
+hr{border:none; height:1px; background:#e1eef7; margin:1rem 0;}
+.small-mono{font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace; font-size:0.85rem;}
+.large-radio .stRadio [role=radiogroup] > label{font-weight:600;}
+footer{visibility:hidden;}

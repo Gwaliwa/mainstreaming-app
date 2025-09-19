@@ -1,0 +1,11 @@
+streamlit~=1.49.1
+pandas~=2.3.2
+scikit-learn~=1.7.2
+pymupdf
+pdfminer.six
+python-docx
+pillow~=11.3.0
+pytesseract~=0.3.13
+
+numpy~=2.3.3
+altair~=5.5.0
