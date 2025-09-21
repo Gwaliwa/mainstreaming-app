@@ -1,0 +1,12 @@
+# ---- SAFE, NON-INTRUSIVE SIDEBAR NAV (paste in app.py where you build the sidebar) ----
+import streamlit as st
+
+with st.sidebar:
+    st.markdown("## Navigation")
+    st.page_link("pages/1_📂_Normalize.py", label="Normalize", icon=":file_folder:")
+    st.page_link("pages/2_📊_Rating.py", label="Rating", icon=":bar_chart:")
+    st.page_link("pages/3_🧩_Topic_Modelling.py", label="Topic Modelling", icon=":jigsaw:")
+    st.page_link("pages/4_🔍_Keyword_Analysis.py", label="Keyword Analysis", icon=":mag:")
+    st.page_link("pages/5_💬_Findings_Chat.py", label="Findings Chat", icon=":speech_balloon:")
+    st.page_link("pages/6_📈_Summary.py", label="Summary", icon=":chart_with_upwards_trend:")
+# ----------------------------------------------------------------------------------------
