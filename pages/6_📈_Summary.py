@@ -1,527 +1,265 @@
-# pages/3_📈_Summary.py
+# pages/4_🧾_Summary.py
 from __future__ import annotations
 import streamlit as st
-st.set_page_config(page_title="Summary • Cross-Session Reports", page_icon="📈", layout="wide")
+st.set_page_config(page_title="Summary • Overview", page_icon="🧾", layout="wide")
 
-import os, re, io, zipfile, base64, unicodedata, datetime as dt
+import os, re, io, base64, datetime as dt, unicodedata
 from pathlib import Path
-from typing import List, Dict, Any, Tuple, Optional
+from typing import List, Dict, Any, Tuple
 
-import pandas as pd
 import numpy as np
+import pandas as pd
 import altair as alt
-import matplotlib.pyplot as plt
 
-# Optional exports (Word/PPT)
-try:
-    from docx import Document
-    from docx.shared import Pt, Inches
-    DOCX_OK = True
-except Exception:
-    DOCX_OK = False
+# =================== STYLE / HEADER ===================
+def _load_css():
+    css_path = Path(__file__).parent.parent / "assets" / "style.css"
+    if css_path.exists():
+        try:
+            st.markdown(f"<style>{css_path.read_text()}</style>", unsafe_allow_html=True)
+        except Exception:
+            pass
 
-try:
-    from pptx import Presentation
-    from pptx.util import Inches as PPTInches, Pt as PPTPt
-    from pptx.enum.text import PP_ALIGN
-    PPTX_OK = True
-except Exception:
-    PPTX_OK = False
+def _header():
+    logo_path = Path(__file__).parent.parent / "assets" / "unicef_logo.png"
+    logo_b64 = ""
+    if logo_path.exists():
+        try:
+            logo_b64 = base64.b64encode(logo_path.read_bytes()).decode("utf-8")
+        except Exception:
+            pass
+    st.markdown(
+        f"""
+        <div style="display:flex; align-items:center; gap:16px; border-bottom:3px solid #1CABE2; padding:8px 0 12px;">
+          {'<img src="data:image/png;base64,'+logo_b64+'" alt="UNICEF logo" style="height:72px; width:auto; display:block;" />' if logo_b64 else ''}
+          <div style="display:flex; flex-direction:column; justify-content:center;">
+            <div style="font-weight:800; font-size:1.8rem; line-height:1.1;">Summary</div>
+            <div style="font-size:0.95rem; opacity:0.85;">
+              High-level overview of your consolidated dataset with filters, KPIs, and quick visuals.
+            </div>
+          </div>
+        </div>
+        """,
+        unsafe_allow_html=True
+    )
 
-# =================== CONSTANTS (reuse from Rating) ===================
-DIMENSIONS = [
-    "Leadership & Accountability",
-    "Policy & Strategy Integration",
-    "Data & Evidence",
-    "Participation & Inclusion",
-    "Resources & Capacities",
-    "Partnerships",
-    "Monitoring, Reporting & Learning",
-    "Safeguards / Do No Harm",
-]
-CRIT_SHORT = {
-    "Leadership & Accountability": "LEAD",
-    "Policy & Strategy Integration": "POLICY",
-    "Data & Evidence": "DATA",
-    "Participation & Inclusion": "PARTICIP",
-    "Resources & Capacities": "RESCAP",
-    "Partnerships": "PARTNER",
-    "Monitoring, Reporting & Learning": "MRL",
-    "Safeguards / Do No Harm": "SAFE",
-}
-BAND_SCHEMES = {
-    "3-level (Gap / Moderate / Strong)": [
-        ("Gap",        0.0, 2.0,  "#fca5a5"),
-        ("Moderate",   2.0, 3.0,  "#fde68a"),
-        ("Strong",     3.0, 4.01, "#86efac"),
-    ],
-    "4-level (Weak / Satisfactory / Good / Strong)": [
-        ("Weak",         0.0, 2.0,  "#fca5a5"),
-        ("Satisfactory", 2.0, 3.0,  "#fcd34d"),
-        ("Good",         3.0, 3.5,  "#93c5fd"),
-        ("Strong",       3.5, 4.01, "#86efac"),
-    ],
-}
-DEFAULT_SCHEME = "3-level (Gap / Moderate / Strong)"
+_load_css(); _header()
 
-def assign_band(score: float, scheme: str) -> tuple[str, str]:
-    for label, lo, hi, color in BAND_SCHEMES[scheme]:
-        if lo <= score < hi:
-            return label, color
-    last = BAND_SCHEMES[scheme][-1]
-    return last[0], last[3]
+# ─────────────────────────────────────────────────────────────
+# Page-scoped session/caches clearing on upload (Summary only)
+# ─────────────────────────────────────────────────────────────
+SUMMARY_PREFIX = "summary_"   # namespace for this page's widget/state keys
 
-def priority_from_avg(avg: float, scheme: str) -> str:
-    if scheme.startswith("3-level"):
-        return "High" if avg < 2.0 else ("Medium" if avg < 3.0 else "Low")
-    else:
-        return "High" if avg < 2.0 else ("Medium" if avg < 3.5 else "Low")
-
-def _slug(s: str, maxlen: int = 64) -> str:
-    import unicodedata, re
-    s = unicodedata.normalize("NFKD", (s or "")).encode("ascii", "ignore").decode("ascii")
-    s = re.sub(r"[^A-Za-z0-9]+", "_", s).strip("_")
-    return s[:maxlen] or "file"
-
-def infer_stream(row) -> str:
-    t = f"{row.get('doc_type','')} {row.get('doc_name','')}".lower()
-    if re.search(r"(country programme|cpd\b)", t): return "CountryProgramme"
-    if re.search(r"(procedure|standard|policy|strategy|safeguard|guidance|branding|information management|communication|comms)", t): return "Communication"
-    return "Other"
-
-def build_filename(stream: str, view: str, focus: str, region: str, year: str, band_scheme: str, ext: str) -> str:
-    ts = dt.datetime.now().strftime("%Y%m%d-%H%M")
-    band = "3band" if "3-level" in band_scheme else "4band"
-    return f"{_slug(stream)}-{_slug(view)}-{_slug(focus)}-{_slug(region or 'All')}-{_slug(year or 'All')}-{band}-{ts}.{ext}"
-
-# =================== LOADING SESSIONS ===================
-def _read_any(path: Path) -> Optional[pd.DataFrame]:
+def _summary_clear_session():
+    """Clear only this page's Streamlit caches and namespaced session keys."""
     try:
-        if path.suffix.lower()==".parquet":
-            return pd.read_parquet(path)
-        elif path.suffix.lower()==".csv":
-            return pd.read_csv(path)
+        st.cache_data.clear()
     except Exception:
-        return None
-    return None
+        pass
+    try:
+        st.cache_resource.clear()
+    except Exception:
+        pass
+    for k in list(st.session_state.keys()):
+        if k.startswith(SUMMARY_PREFIX):
+            del st.session_state[k]
 
+def _summary_save_uploaded_csv(uploaded) -> str:
+    """Persist uploaded CSV and return its local path."""
+    uploads_dir = Path("uploads")
+    uploads_dir.mkdir(parents=True, exist_ok=True)
+    ts = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    out = uploads_dir / f"consolidated_{ts}.csv"
+    out.write_bytes(uploaded.getbuffer())
+    return str(out)
+
+# =================== LOAD DATA ===================
 @st.cache_data(show_spinner=False)
-def load_sessions(session_dir: str) -> pd.DataFrame:
-    """Load all ratings session files (csv/parquet) into a single frame."""
-    p = Path(session_dir)
-    if not p.exists():
-        return pd.DataFrame()
-    frames = []
-    for f in sorted(p.glob("*.parquet")) + sorted(p.glob("*.csv")):
-        if "rating" in f.name or "ratings" in f.name:  # soft filter
-            df = _read_any(f)
-            if df is None or df.empty: continue
-            # standardize likely columns
-            cols = {c.lower(): c for c in df.columns}
-            # promote to expected names
-            def pick(*names):
-                for n in names:
-                    if n in df.columns: return n
-                    if n.lower() in cols: return cols[n.lower()]
-                return None
-            # we expect at minimum: doc_name, doc_type, country, unicef_region, year, dimension, score/band, evidence
-            # add missing placeholders
-            for req in ["doc_name","doc_type","country","unicef_region","year","dimension","score","band","evidence","recommendation"]:
-                if pick(req) is None:
-                    df[req] = ""
-                elif req!="score":
-                    df.rename(columns={pick(req): req}, inplace=True)
-            # score cast
-            sname = pick("score","score_0_4")
-            df.rename(columns={sname:"score"}, inplace=True)
-            df["score"] = pd.to_numeric(df["score"], errors="coerce").fillna(0.0)
-            # session timestamp
-            if pick("scored_at","exported_at") is None:
-                df["scored_at"] = dt.datetime.utcnow().isoformat()
-            else:
-                df.rename(columns={pick("scored_at","exported_at"):"scored_at"}, inplace=True)
-            frames.append(df)
-    if not frames:
-        return pd.DataFrame()
-    all_df = pd.concat(frames, ignore_index=True)
-    # derive stream
-    all_df["stream"] = all_df.apply(infer_stream, axis=1)
-    # clean year to str
-    all_df["year"] = all_df["year"].astype(str)
-    # priority per row (optional)
-    return all_df
+def load_consolidated(path: str, _key: float) -> pd.DataFrame:
+    df = pd.read_csv(path)
 
-# =================== SIDEBAR ===================
+    # Ensure expected metadata columns exist
+    for col in ["doc_name","provenance","doc_type","country","unicef_region","year"]:
+        if col not in df.columns:
+            df[col] = ""
+
+    # Ensure analysis_text exists (Normalize should have created it)
+    if "analysis_text" not in df.columns:
+        if "Findings" in df.columns:
+            df["analysis_text"] = df["Findings"].fillna("")
+        elif "section_text" in df.columns:
+            df["analysis_text"] = df["section_text"].fillna("")
+        elif "full_text" in df.columns:
+            df["analysis_text"] = df["full_text"].fillna("")
+        else:
+            df["analysis_text"] = ""
+
+    # Normalize types
+    for c in ["doc_name","provenance","doc_type","country","unicef_region"]:
+        df[c] = df[c].astype(str).str.strip()
+
+    # Normalize year if possible
+    df["year"] = df["year"].astype(str).str.extract(r"(19[5-9]\d|20[0-3]\d)", expand=False)
+
+    # Clean text
+    df["analysis_text"] = df["analysis_text"].fillna("").astype(str)
+
+    return df
+
+# Current shared CSV path (set by Normalize/other pages or default)
+csv_path = st.session_state.get("consolidated_csv_path") or "consolidated.csv"
+
+# =================== SIDEBAR: Data source & upload ===================
 with st.sidebar:
-    st.subheader("Data")
-    session_dir = st.text_input("Sessions folder", value="sessions")
-    df = load_sessions(session_dir)
-    if df.empty:
-        st.warning("No session files found in the folder. Export from the Rating page first.")
-    streams = ["All"] + sorted(df["stream"].dropna().unique().tolist()) if not df.empty else ["All"]
-    regions = ["All"] + sorted(x for x in df["unicef_region"].fillna("").unique().tolist() if x) if not df.empty else ["All"]
-    years = ["All"] + sorted(x for x in df["year"].fillna("").unique().tolist() if x) if not df.empty else ["All"]
-    doc_types = ["All"] + sorted(x for x in df["doc_type"].fillna("").unique().tolist() if x) if not df.empty else ["All"]
+    st.subheader("Data source")
+    st.caption(f"Current CSV: `{csv_path}`")
+    up = st.file_uploader("Upload consolidated CSV", type=["csv"], key=f"{SUMMARY_PREFIX}uploader")
+    if up is not None:
+        try:
+            new_path = _summary_save_uploaded_csv(up)
+            st.session_state["consolidated_csv_path"] = new_path  # shared across pages
+            st.toast("Uploaded new CSV. Reloading Summary with the new dataset…", icon="🔄")
+            _summary_clear_session()  # clear only Summary caches & state
+            st.rerun()
+        except Exception as e:
+            st.error(f"Upload failed: {e}")
 
-    sel_stream = st.selectbox("Stream", streams, index=0)
-    sel_region = st.selectbox("Region", regions, index=0)
-    sel_year = st.selectbox("Year", years, index=0)
-    sel_doc_type = st.selectbox("Doc type", doc_types, index=0)
-
-    st.markdown("---")
-    st.subheader("Scoring display")
-    band_scheme = st.radio("Banding", list(BAND_SCHEMES.keys()),
-                           index=list(BAND_SCHEMES.keys()).index(DEFAULT_SCHEME))
-    scale_mode = st.radio("Score scale", ["0–4", "0–100%"], index=0, horizontal=True)
-
-def to_display(score: float, scale: str) -> str:
-    return f"{score:.2f}" if scale == "0–4" else f"{round(score/4*100):d}%"
-
-def apply_filters(df: pd.DataFrame) -> pd.DataFrame:
-    out = df.copy()
-    if sel_stream != "All": out = out[out["stream"] == sel_stream]
-    if sel_region != "All": out = out[out["unicef_region"].astype(str) == sel_region]
-    if sel_year != "All": out = out[out["year"].astype(str) == sel_year]
-    if sel_doc_type != "All": out = out[out["doc_type"].astype(str) == sel_doc_type]
-    return out
-
-st.title("Summary")
-st.caption("Cross-session roll-ups, comparisons, and one-click Word/PPT exports.")
-
-if df.empty:
+# =================== LOAD (after potential upload) ===================
+if not os.path.exists(csv_path):
+    st.error("No consolidated data found. Please run **Normalize** first or upload a CSV.")
     st.stop()
 
-fdf = apply_filters(df)
-st.write(f"**Loaded rows:** {len(df):,}  |  **After filters:** {len(fdf):,}")
+_csv_mtime = os.path.getmtime(csv_path)
+df_all = load_consolidated(csv_path, _csv_mtime)
+if df_all.empty:
+    st.warning("Consolidated file is empty. Please reconsolidate in **Normalize**.")
+    st.stop()
 
-# =================== VIEW TABS ===================
-tab_exec, tab_crit, tab_doc = st.tabs(["Executive Summary", "By criteria", "By document"])
+# =================== FILTERS ===================
+with st.sidebar:
+    st.subheader("Filters")
+    regions = ["All"] + sorted([r for r in df_all["unicef_region"].dropna().unique().tolist() if str(r).strip()])
+    years   = ["All"] + sorted([y for y in df_all["year"].dropna().unique().tolist() if str(y).strip()])
+    region_f = st.selectbox("Region", regions, index=0, key=f"{SUMMARY_PREFIX}region")
+    year_f   = st.selectbox("Year", years, index=0, key=f"{SUMMARY_PREFIX}year")
 
-# ---------- Executive Summary ----------
-with tab_exec:
-    # average per dimension across all docs in view
-    g = fdf.groupby("dimension", as_index=False).agg(score=("score","mean"))
-    if g.empty:
-        st.info("No data in current view.")
-    else:
-        g["band"] = g["score"].apply(lambda s: assign_band(s, band_scheme)[0])
-        g["color"] = g["score"].apply(lambda s: assign_band(s, band_scheme)[1])
-        g = g.sort_values("score", ascending=False)
+def _apply_filters(df_in: pd.DataFrame, region: str, year: str) -> pd.DataFrame:
+    out = df_in.copy()
+    if region != "All":
+        out = out[out["unicef_region"].astype(str) == region]
+    if year != "All":
+        out = out[out["year"].astype(str) == year]
+    return out
 
-        # Overall bar
-        ch = alt.Chart(g).mark_bar().encode(
-            x=alt.X('score:Q', scale=alt.Scale(domain=[0,4]), title="Avg score (0–4)"),
-            y=alt.Y('dimension:N', sort='-x'),
-            color=alt.Color('band:N',
-                scale=alt.Scale(domain=[b[0] for b in BAND_SCHEMES[band_scheme]],
-                                range=[b[3] for b in BAND_SCHEMES[band_scheme]])),
-            tooltip=['dimension','band','score']
-        ).properties(height=320)
-        st.altair_chart(ch, use_container_width=True)
+df = _apply_filters(df_all, region_f, year_f)
+if df.empty:
+    st.info("No documents match the current filters.")
+    st.stop()
 
-        # Strengths / gaps
-        strengths = g[g["band"]=="Strong"]
-        gaps_label = "Gap" if band_scheme.startswith("3-level") else "Weak"
-        gaps = g[g["band"]==gaps_label]
+# =================== KPIs ===================
+def _chars(s: str) -> int:
+    return len(s or "")
 
-        c1, c2 = st.columns(2)
-        with c1:
-            st.markdown("**Top strengths**" if not strengths.empty else "**Highest scoring (no Strong yet)**")
-            s_tbl = (strengths if not strengths.empty else g).head(3)[["dimension","score"]].copy()
-            s_tbl["score"] = s_tbl["score"].apply(lambda s: to_display(s, scale_mode))
-            st.table(s_tbl)
-        with c2:
-            st.markdown("**Top gaps**" if not gaps.empty else "**Lowest scoring (no Gap/Weak)**")
-            g_tbl = (gaps if not gaps.empty else g.sort_values("score")).head(3)[["dimension","score"]].copy()
-            g_tbl["score"] = g_tbl["score"].apply(lambda s: to_display(s, scale_mode))
-            st.table(g_tbl)
+def _words(s: str) -> int:
+    return len(re.findall(r"\w+(?:'\w+)?", s or ""))
 
-        # Heatmap by Region or Doc type
-        st.markdown("### Heatmap")
-        axis = st.radio("Breakdown by", ["unicef_region","doc_type"], horizontal=True)
-        h = fdf.groupby([axis,"dimension"], as_index=False).agg(score=("score","mean"))
-        # pivot for display
-        pivot = h.pivot(index="dimension", columns=axis, values="score").reindex(DIMENSIONS)
-        st.dataframe(pivot.round(2), use_container_width=True)
+n_docs     = int(df["doc_name"].nunique())
+n_countries= int(df["country"].replace("", np.nan).dropna().nunique())
+n_regions  = int(df["unicef_region"].replace("", np.nan).dropna().nunique())
+tot_chars  = int(df["analysis_text"].map(_chars).sum())
+tot_words  = int(df["analysis_text"].map(_words).sum())
+avg_words  = int(round(df["analysis_text"].map(_words).replace(0, np.nan).mean() or 0))
 
-        # ======== Exports (Executive Summary) ========
-        def make_bar_png(df_in: pd.DataFrame) -> bytes:
-            fig, ax = plt.subplots(figsize=(8, 4.5))
-            dd = df_in.sort_values("score")
-            ax.barh(dd["dimension"], dd["score"])
-            ax.set_xlim(0,4); ax.set_xlabel("Avg score (0–4)")
-            ax.set_title("Average by criterion")
-            plt.tight_layout()
-            buf = io.BytesIO(); fig.savefig(buf, format="png", dpi=180); plt.close(fig)
-            return buf.getvalue()
+l, r, r2 = st.columns([1.2,1,1])
+with l:
+    st.metric("Documents", n_docs)
+    st.caption("Distinct `doc_name` values in current filters.")
+with r:
+    st.metric("Countries / Regions", f"{n_countries} / {n_regions}")
+    st.caption("Distinct `country` and `unicef_region` values.")
+with r2:
+    st.metric("Total words / Avg per doc", f"{tot_words:,} / {avg_words:,}")
+    st.caption("Approximate tokenized counts.")
 
-        def make_heatmap_png(piv: pd.DataFrame) -> bytes:
-            fig, ax = plt.subplots(figsize=(8, 4.5))
-            data = piv.values.astype(float)
-            im = ax.imshow(data, aspect="auto")
-            ax.set_yticks(np.arange(len(piv.index))); ax.set_yticklabels(piv.index)
-            ax.set_xticks(np.arange(len(piv.columns))); ax.set_xticklabels(piv.columns, rotation=45, ha="right")
-            ax.set_title("Heatmap (avg score)")
-            fig.colorbar(im, ax=ax)
-            plt.tight_layout()
-            buf = io.BytesIO(); fig.savefig(buf, format="png", dpi=180); plt.close(fig)
-            return buf.getvalue()
+# =================== VISUALS ===================
+st.markdown("### Composition")
 
-        # Narrative paragraph
-        avg_all = fdf["score"].mean() if not fdf.empty else 0.0
-        prio_all = priority_from_avg(float(avg_all), band_scheme)
-        exec_paragraph = (
-            f"Across {len(fdf['doc_name'].unique())} documents in view, the average criterion score is "
-            f"{avg_all:.2f} ({prio_all} priority). "
-            f"Top strength(s): {', '.join(strengths['dimension'].tolist()) or '—'}. "
-            f"Top gap(s): {', '.join(gaps['dimension'].tolist()) or '—'}."
-        )
+# Docs by region
+by_region = (
+    df.assign(_one=1)
+      .groupby("unicef_region", as_index=False)["_one"].sum()
+      .rename(columns={"_one":"count"})
+      .sort_values("count", ascending=False)
+)
+if not by_region.empty:
+    ch_reg = alt.Chart(by_region).mark_bar().encode(
+        x=alt.X("count:Q", title="Documents"),
+        y=alt.Y("unicef_region:N", sort="-x", title="Region"),
+        tooltip=["unicef_region","count"]
+    ).properties(height=min(320, 28*len(by_region)+60))
+    st.altair_chart(ch_reg, use_container_width=True)
+else:
+    st.caption("No region info to chart.")
 
-        # Build files
-        stream_for_name = sel_stream if sel_stream!="All" else "All"
-        focus = "all-criteria"
-        csv_name  = build_filename(stream_for_name, "overall", focus, sel_region, sel_year, band_scheme, "csv")
-        docx_name = build_filename(stream_for_name, "overall", focus, sel_region, sel_year, band_scheme, "docx" if DOCX_OK else "txt")
-        pptx_name = build_filename(stream_for_name, "overall", focus, sel_region, sel_year, band_scheme, "pptx" if PPTX_OK else "zip")
+# Docs by year
+by_year = (
+    df.assign(_one=1)
+      .groupby("year", as_index=False)["_one"].sum()
+      .rename(columns={"_one":"count"})
+      .sort_values("year")
+)
+if not by_year.empty:
+    ch_year = alt.Chart(by_year).mark_line(point=True).encode(
+        x=alt.X("year:N", title="Year"),
+        y=alt.Y("count:Q", title="Documents"),
+        tooltip=["year","count"]
+    ).properties(height=260)
+    st.altair_chart(ch_year, use_container_width=True)
 
-        # CSV export (flattened)
-        out_csv = g.copy()
-        out_csv.insert(0, "criteria", out_csv.pop("dimension"))
-        out_csv["average"] = out_csv["score"]; out_csv.drop(columns=["score"], inplace=True)
-        out_csv["band"] = out_csv["band"]
-        csv_bytes = out_csv.to_csv(index=False).encode("utf-8")
-        st.download_button("Download CSV (Executive Summary)", data=csv_bytes, file_name=csv_name, mime="text/csv")
+# Text length distribution
+lens = df[["doc_name","analysis_text"]].copy()
+lens["words"] = lens["analysis_text"].map(_words)
+if not lens.empty:
+    ch_len = alt.Chart(lens).mark_bar().encode(
+        x=alt.X("words:Q", bin=alt.Bin(maxbins=30), title="Words per document"),
+        y=alt.Y("count()", title="Documents"),
+        tooltip=[alt.Tooltip("count()", title="Docs")]
+    ).properties(height=260)
+    st.altair_chart(ch_len, use_container_width=True)
 
-        # Word export (with charts)
-        bar_png = make_bar_png(g)
-        heat_png = make_heatmap_png(pivot.fillna(0.0))
+# =================== SAMPLE PREVIEW ===================
+st.markdown("### Sample preview")
+preview_cols = ["doc_name","doc_type","country","unicef_region","year","analysis_text"]
+show = df[preview_cols].copy()
+show["analysis_text"] = show["analysis_text"].str.slice(0, 600) + show["analysis_text"].str.slice(600, 601).apply(lambda x: "…" if isinstance(x, str) and x else "")
+st.dataframe(show.rename(columns={
+    "doc_name":"Document",
+    "doc_type":"Type",
+    "country":"Country",
+    "unicef_region":"Region",
+    "year":"Year",
+    "analysis_text":"Analysis (preview)"
+}), use_container_width=True, hide_index=True)
 
-        def make_docx_exec() -> bytes:
-            if not DOCX_OK:
-                txt = f"Executive Summary\n\n{exec_paragraph}\n\n{out_csv.to_csv(index=False)}"
-                return txt.encode("utf-8")
-            doc = Document()
-            styles = doc.styles["Normal"].font; styles.name = "Calibri"; styles.size = Pt(11)
-            doc.add_heading("Executive Summary", 0)
-            sub = f"Stream: {sel_stream} | Region: {sel_region} | Year: {sel_year} | Band: {'3' if band_scheme.startswith('3-') else '4'}"
-            doc.add_paragraph(sub)
-            doc.add_paragraph(exec_paragraph)
-            doc.add_heading("Average by criterion", level=1)
-            doc.add_picture(io.BytesIO(bar_png), width=Inches(6.5))
-            doc.add_heading("Heatmap", level=1)
-            doc.add_picture(io.BytesIO(heat_png), width=Inches(6.5))
-            # Table
-            doc.add_heading("Details", level=1)
-            cols = ["criteria","average","band"]
-            t = doc.add_table(rows=1, cols=len(cols))
-            for i,c in enumerate(cols): t.rows[0].cells[i].text = c
-            tmp = out_csv[cols].copy()
-            for _, r in tmp.iterrows():
-                cells = t.add_row().cells
-                for i,c in enumerate(cols):
-                    cells[i].text = str(r[c])
-            bio = io.BytesIO(); doc.save(bio); return bio.getvalue()
+# =================== DOWNLOADS ===================
+def _df_to_csv_bytes(df_: pd.DataFrame) -> bytes:
+    return df_.to_csv(index=False).encode("utf-8")
 
-        doc_bytes = make_docx_exec()
-        st.download_button("Download Word (Executive Summary)", data=doc_bytes, file_name=docx_name,
-                           mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document" if DOCX_OK else "text/plain")
+st.markdown("### Downloads")
+stub_region = region_f or "All"
+stub_year   = year_f or "All"
+ts = dt.datetime.now().strftime("%Y%m%d-%H%M")
 
-        # PPT export
-        def make_pptx_exec() -> bytes:
-            if not PPTX_OK:
-                # simple ZIP fallback with PNGs
-                zbuf = io.BytesIO()
-                with zipfile.ZipFile(zbuf, "w", compression=zipfile.ZIP_DEFLATED) as z:
-                    z.writestr("average_bar.png", bar_png)
-                    z.writestr("heatmap.png", heat_png)
-                    z.writestr("summary.txt", exec_paragraph.encode("utf-8"))
-                return zbuf.getvalue()
-            prs = Presentation()
-            # Title slide
-            s = prs.slides.add_slide(prs.slide_layouts[0])
-            s.shapes.title.text = "Executive Summary"
-            s.placeholders[1].text = f"Stream: {sel_stream} | Region: {sel_region} | Year: {sel_year}\n{exec_paragraph}"
-            # Bar slide
-            s2 = prs.slides.add_slide(prs.slide_layouts[5])
-            s2.shapes.title.text = "Average by criterion"
-            left, top = PPTInches(1), PPTInches(1.5)
-            pic = s2.shapes.add_picture(io.BytesIO(bar_png), left, top, width=PPTInches(8))
-            # Heatmap slide
-            s3 = prs.slides.add_slide(prs.slide_layouts[5])
-            s3.shapes.title.text = "Heatmap"
-            s3.shapes.add_picture(io.BytesIO(heat_png), PPTInches(1), PPTInches(1.5), width=PPTInches(8))
-            bio = io.BytesIO(); prs.save(bio); return bio.getvalue()
+st.download_button(
+    "Download filtered dataset (CSV)",
+    data=_df_to_csv_bytes(df),
+    file_name=f"summary-filtered-{stub_region}-{stub_year}-{ts}.csv",
+    mime="text/csv"
+)
 
-        ppt_bytes = make_pptx_exec()
-        st.download_button("Download PPT (Executive Summary)",
-                           data=ppt_bytes, file_name=pptx_name,
-                           mime="application/vnd.openxmlformats-officedocument.presentationml.presentation" if PPTX_OK else "application/zip")
-
-# ---------- By Criteria ----------
-with tab_crit:
-    sel_crit = st.selectbox("Criteria", DIMENSIONS, index=0, key="summary_sel_crit")
-    dfc = fdf[fdf["dimension"]==sel_crit].copy()
-    if dfc.empty:
-        st.info("No rows for this criterion in current view.")
-    else:
-        dfc = dfc.sort_values("score", ascending=False)
-        dfc["band"] = dfc["score"].apply(lambda s: assign_band(s, band_scheme)[0])
-        avg_score = dfc["score"].mean()
-        prio = priority_from_avg(float(avg_score), band_scheme)
-
-        st.metric("Average score", to_display(avg_score, scale_mode))
-        st.write(f"**Priority:** {prio}")
-
-        ch = alt.Chart(dfc).mark_bar().encode(
-            x=alt.X('score:Q', scale=alt.Scale(domain=[0,4]), title="Score (0–4)"),
-            y=alt.Y('doc_name:N', sort='-x', title='Document'),
-            color=alt.Color('band:N')
-        ).properties(height=min(500, 22*len(dfc)+60))
-        st.altair_chart(ch, use_container_width=True)
-
-        # Evidence paragraph (one bullet per doc)
-        def evidence_paragraph_by_criteria(crit_df: pd.DataFrame) -> str:
-            lines = []
-            for _, r in crit_df.iterrows():
-                ev = str(r.get("evidence","")).strip()
-                if not ev: continue
-                lines.append(f"- {r['doc_name']}: {ev.rstrip('.')}.")
-            return "\n".join(lines) or "- No explicit evidence sentences were detected."
-
-        para_text = evidence_paragraph_by_criteria(dfc)
-
-        # Table & downloads
-        show_cols = ["doc_name","doc_type","country","unicef_region","year","score","band","evidence","recommendation"]
-        st.dataframe(dfc[show_cols], use_container_width=True, hide_index=True)
-
-        # Exports
-        stream_for_name = sel_stream if sel_stream!="All" else "All"
-        csv_name  = build_filename(stream_for_name, "by-criteria", CRIT_SHORT[sel_crit], sel_region, sel_year, band_scheme, "csv")
-        docx_name = build_filename(stream_for_name, "by-criteria", CRIT_SHORT[sel_crit], sel_region, sel_year, band_scheme, "docx" if DOCX_OK else "txt")
-
-        st.download_button("Download CSV (this criteria)",
-                           data=dfc[show_cols].to_csv(index=False).encode("utf-8"),
-                           file_name=csv_name, mime="text/csv")
-
-        def make_docx_bycrit() -> bytes:
-            if not DOCX_OK:
-                txt = f"{sel_crit}\nPriority: {prio}\n\n{para_text}\n\n{dfc[show_cols].to_csv(index=False)}"
-                return txt.encode("utf-8")
-            doc = Document()
-            styles = doc.styles["Normal"].font; styles.name="Calibri"; styles.size=Pt(11)
-            doc.add_heading(f"By criteria — {sel_crit}", 0)
-            doc.add_paragraph(f"Region: {sel_region} | Year: {sel_year} | Average: {avg_score:.2f} | Priority: {prio}")
-            doc.add_heading("Evidence (narrative)", level=1)
-            for line in para_text.splitlines():
-                if line.strip(): doc.add_paragraph(line)
-            doc.add_heading("Details", level=1)
-            cols = show_cols
-            t = doc.add_table(rows=1, cols=len(cols))
-            for i,c in enumerate(cols): t.rows[0].cells[i].text = c
-            for _, r in dfc[cols].iterrows():
-                cells = t.add_row().cells
-                for i,c in enumerate(cols):
-                    cells[i].text = str(r[c])
-            bio = io.BytesIO(); doc.save(bio); return bio.getvalue()
-
-        st.download_button("Download Word (with evidence)", data=make_docx_bycrit(),
-                           file_name=docx_name,
-                           mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document" if DOCX_OK else "text/plain")
-
-# ---------- By Document ----------
-with tab_doc:
-    docs = sorted(fdf["doc_name"].dropna().astype(str).unique().tolist())
-    if not docs:
-        st.info("No documents in current view.")
-        st.stop()
-    sel_doc = st.selectbox("Document", docs, index=0, key="summary_sel_doc")
-    dfd = fdf[fdf["doc_name"]==sel_doc].copy()
-    if dfd.empty:
-        st.info("No rows for this document in current view.")
-    else:
-        bydim = dfd.groupby("dimension", as_index=False).agg(score=("score","mean"),
-                                                             evidence=("evidence","first"),
-                                                             recommendation=("recommendation","first"))
-        bydim["band"] = bydim["score"].apply(lambda s: assign_band(s, band_scheme)[0])
-        overall = float(bydim["score"].mean())
-        prio = priority_from_avg(overall, band_scheme)
-
-        left, right = st.columns([2,1])
-        with left:
-            meta = dfd.iloc[0]
-            st.markdown(f"**Type:** {meta.get('doc_type','')} | **Country:** {meta.get('country','')} | **Region:** {meta.get('unicef_region','')} | **Year:** {meta.get('year','')}")
-        with right:
-            st.metric("Overall score", to_display(overall, scale_mode))
-            st.caption(f"Priority: {prio}")
-
-        ch = alt.Chart(bydim).mark_bar().encode(
-            x=alt.X('score:Q', scale=alt.Scale(domain=[0,4]), title="Score (0–4)"),
-            y=alt.Y('dimension:N', sort='-x'),
-            color=alt.Color('band:N')
-        ).properties(height=300)
-        st.altair_chart(ch, use_container_width=True)
-
-        # Evidence paragraph (one bullet per dimension)
-        def evidence_paragraph_by_document(dim_df: pd.DataFrame) -> str:
-            lines = []
-            for _, r in dim_df.sort_values("dimension").iterrows():
-                ev = str(r.get("evidence","")).strip()
-                if not ev: continue
-                lines.append(f"- {r['dimension']}: {ev.rstrip('.')}.")
-            return "\n".join(lines) or "- No explicit evidence sentences were detected."
-        para_text = evidence_paragraph_by_document(bydim)
-
-        show_cols = ["dimension","score","band","evidence","recommendation"]
-        st.dataframe(bydim[show_cols], use_container_width=True, hide_index=True)
-
-        # Exports
-        stream_for_name = infer_stream(dfd.iloc[0].to_dict())
-        csv_name  = build_filename(stream_for_name, "by-document", sel_doc, dfd.iloc[0]["unicef_region"], dfd.iloc[0]["year"], band_scheme, "csv")
-        docx_name = build_filename(stream_for_name, "by-document", sel_doc, dfd.iloc[0]["unicef_region"], dfd.iloc[0]["year"], band_scheme, "docx" if DOCX_OK else "txt")
-
-        st.download_button("Download CSV (this document)",
-                           data=bydim[show_cols].to_csv(index=False).encode("utf-8"),
-                           file_name=csv_name, mime="text/csv")
-
-        def make_docx_bydoc() -> bytes:
-            if not DOCX_OK:
-                txt = f"{sel_doc}\nOverall {overall:.2f} ({prio})\n\n{para_text}\n\n{bydim[show_cols].to_csv(index=False)}"
-                return txt.encode("utf-8")
-            doc = Document()
-            styles = doc.styles["Normal"].font; styles.name = "Calibri"; styles.size = Pt(11)
-            doc.add_heading(f"By document — {sel_doc}", 0)
-            doc.add_paragraph(f"Overall {overall:.2f} ({prio}) | Region: {dfd.iloc[0]['unicef_region']} | Year: {dfd.iloc[0]['year']}")
-            # chart image
-            fig, ax = plt.subplots(figsize=(8, 4.5))
-            dd = bydim.sort_values("score")
-            ax.barh(dd["dimension"], dd["score"])
-            ax.set_xlim(0,4); ax.set_xlabel("Score (0–4)"); ax.set_title("Scores by criterion")
-            plt.tight_layout()
-            bar_png = io.BytesIO(); fig.savefig(bar_png, format="png", dpi=180); plt.close(fig)
-            bar_png.seek(0)
-            doc.add_picture(bar_png, width=Inches(6.5))
-            # narrative
-            doc.add_heading("Evidence (narrative)", level=1)
-            for line in para_text.splitlines():
-                if line.strip(): doc.add_paragraph(line)
-            # table
-            doc.add_heading("Details", level=1)
-            cols = show_cols
-            t = doc.add_table(rows=1, cols=len(cols))
-            for i,c in enumerate(cols): t.rows[0].cells[i].text = c
-            for _, r in bydim[cols].iterrows():
-                cells = t.add_row().cells
-                for i,c in enumerate(cols):
-                    cells[i].text = str(r[c])
-            bio = io.BytesIO(); doc.save(bio); return bio.getvalue()
-
-        st.download_button("Download Word (with evidence)", data=make_docx_bydoc(),
-                           file_name=docx_name,
-                           mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document" if DOCX_OK else "text/plain")
-
-# ============== FOOTNOTE ==============
+# =================== FOOTNOTE ===================
 st.caption(
-    "Notes: Priority = band-based mapping of averages (same thresholds as Rating page). "
-    "Executive Summary exports include a bar chart and heatmap in Word/PPT. "
-    "Charts in-app use Altair; exported images are generated with Matplotlib for reliability."
+    "Uploading a CSV here clears only the **Summary** page’s caches and widget state; "
+    "page navigation keeps your settings. The shared `consolidated_csv_path` is updated "
+    "so other pages pick up the new dataset automatically."
 )

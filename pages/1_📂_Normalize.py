@@ -6,6 +6,16 @@ import os, re, base64, tempfile
 from pathlib import Path
 import pandas as pd
 
+# NEW: dataset guard (auto-clear data caches when uploads change)
+try:
+    from utils.session_data_guard import compute_dataset_id, ensure_fresh_dataset
+except Exception:
+    # Soft fallback if helper isn't present yet (won't break the page)
+    def compute_dataset_id(*, consolidated_path: str | None = None, uploaded_files=None) -> str:
+        return ""
+    def ensure_fresh_dataset(dataset_id: str) -> bool:
+        return False
+
 # =================== SETTINGS ===================
 SHOW_DIAGNOSTICS = False  # set True if you want sidebar debug info
 
@@ -186,6 +196,12 @@ uploaded = st.file_uploader(
     type=["pdf","docx","doc","txt"],
     accept_multiple_files=True
 )
+
+# NEW: auto-clear old caches when a new set of files is uploaded
+_dataset_id = compute_dataset_id(uploaded_files=uploaded) if uploaded else ""
+if _dataset_id and ensure_fresh_dataset(_dataset_id):
+    st.toast("Detected new upload(s). Data caches refreshed.", icon="🔄")
+
 if not uploaded:
     st.info("Upload one or more files to begin.")
     st.stop()
@@ -193,6 +209,8 @@ if not uploaded:
 # Persist uploaded bytes across reruns
 if "files_payload" not in st.session_state:
     st.session_state.files_payload = []
+
+# If the current uploader contents differ from previously persisted payload, refresh it
 if uploaded and (len(st.session_state.files_payload) != len(uploaded) or
                  [f.name for f in uploaded] != [p["name"] for p in st.session_state.files_payload]):
     st.session_state.files_payload = [{"name": f.name, "data": f.read()} for f in uploaded]
@@ -392,8 +410,6 @@ if submitted:
             df["analysis_text"] = df.get("Findings", "")
 
     # ---------- Mode-A soft rescue (only for the chosen heading) ----------
-    # If strict extraction yielded empty analysis_text, try a LIGHT alias window
-    # that matches aliases anywhere on a line (no first-page fallback).
     def _soft_rescue_extract(txt: str, aliases: list, win_lines: int = 12) -> str:
         if not isinstance(txt, str) or not txt.strip():
             return ""

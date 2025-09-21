@@ -3,7 +3,7 @@ from __future__ import annotations
 import streamlit as st
 st.set_page_config(page_title="Keyword Analysis • Exact & Semantic-ish", page_icon="🔎", layout="wide")
 
-import os, re, base64, io, unicodedata
+import os, re, base64, io, unicodedata, datetime as dt
 from pathlib import Path
 from typing import List, Dict, Any, Tuple
 import numpy as np
@@ -21,6 +21,22 @@ try:
     VADER_OK = True
 except Exception:
     VADER_OK = False
+
+# =================== PAGE-SCOPED RESET (upload-triggered only) ===================
+def _clear_kw_session(reason: str = ""):
+    """Clear caches and page-local UI state, then rerun. Used only after uploads."""
+    try:
+        st.cache_data.clear()
+        st.cache_resource.clear()
+    except Exception:
+        pass
+    # Drop page-local keys only (keep other pages intact)
+    for k in list(st.session_state.keys()):
+        if k.startswith("kw_"):
+            st.session_state.pop(k, None)
+    if reason:
+        st.toast(f"Reloading Keyword Analysis (reason: {reason})", icon="🔄")
+    st.rerun()
 
 # =================== STYLE / HEADER ===================
 def load_css():
@@ -94,9 +110,54 @@ def load_consolidated(path: str, _key: float) -> pd.DataFrame:
     df["analysis_text"] = df["analysis_text"].fillna("").astype(str)
     return df[df["analysis_text"].str.len() > 50].reset_index(drop=True)
 
+# =================== SIDEBAR: UPLOAD (clears this page only) + FILTERS ===================
+with st.sidebar:
+    st.subheader("Input")
+    uploaded = st.file_uploader(
+        "Upload consolidated CSV",
+        type=["csv"],
+        key="kw_uploader",
+        help="Uploading here refreshes only the Keyword Analysis page (other pages stay intact)."
+    )
+    if uploaded is not None:
+        try:
+            stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+            up_path = Path(f"consolidated_uploaded_{stamp}.csv")
+            up_path.write_bytes(uploaded.getvalue())
+            st.session_state["consolidated_csv_path"] = str(up_path)
+            st.success(f"Uploaded and saved as: {up_path.name}")
+            _clear_kw_session("new CSV uploaded")
+        except Exception as e:
+            st.error(f"Upload failed: {e}")
+
+    st.markdown("---")
+    st.subheader("Filters")
+
+    # Current path (read-only display to avoid accidental resets)
+    st.caption(f"Source: `{st.session_state.get('consolidated_csv_path') or 'consolidated.csv'}`")
+
+    # Filters below
+    # (Note: df_all is loaded *after* sidebar; we guard on existence later)
+    region_f = st.selectbox("Region", ["All"], index=0, key="kw_region_placeholder")
+    year_f   = st.selectbox("Year", ["All"], index=0, key="kw_year_placeholder")
+
+    st.markdown("---")
+    st.subheader("Keywords")
+    kw_input = st.text_area("Enter keywords (comma-separated)", value="child, safeguarding, accessibility, KPIs, logframe", key="kw_kw_input")
+    match_whole = st.checkbox("Match whole words (exact counts)", value=True, key="kw_whole")
+
+    st.markdown("---")
+    st.subheader("Semantic-ish settings")
+    use_semantic = st.checkbox("Use semantic model if available", value=True, key="kw_use_sem")
+    sim_threshold = st.slider("Similarity threshold", 0.10, 0.90, 0.55, 0.01,
+                              help="Higher = stricter match. Only sentences above this are counted.",
+                              key="kw_sim_thresh")
+    max_hits_per_doc = st.slider("Max semantic snippets per doc", 1, 10, 3, 1, key="kw_max_hits")
+
+# Load after potential upload
 csv_path = st.session_state.get("consolidated_csv_path") or "consolidated.csv"
 if not os.path.exists(csv_path):
-    st.error("No consolidated data found. Please run **Normalize** first to create `consolidated.csv`.")
+    st.error("No consolidated data found. Please run **Normalize** first to create `consolidated.csv`, or upload a CSV here.")
     st.stop()
 
 _csv_mtime = os.path.getmtime(csv_path)
@@ -105,26 +166,18 @@ if df_all.empty:
     st.warning("No analyzable text found.")
     st.stop()
 
-# =================== SIDEBAR / FILTERS ===================
+# Now that df_all is available, rebuild the real filter widgets with options (and keep previous selections if present)
 with st.sidebar:
-    st.subheader("Filters")
+    # Re-render Region/Year with actual options, but keep state keys stable
     regions = ["All"] + sorted([x for x in df_all["unicef_region"].fillna("").unique().tolist() if x])
-    years = ["All"] + sorted([x for x in df_all["year"].fillna("").unique().tolist() if x])
+    years   = ["All"] + sorted([x for x in df_all["year"].fillna("").unique().tolist() if x])
 
-    region_f = st.selectbox("Region", regions, index=0)
-    year_f   = st.selectbox("Year", years, index=0)
+    # Preserve prior values where possible
+    prev_region = st.session_state.get("kw_region") or "All"
+    prev_year   = st.session_state.get("kw_year") or "All"
 
-    st.markdown("---")
-    st.subheader("Keywords")
-    kw_input = st.text_area("Enter keywords (comma-separated)", value="child, safeguarding, accessibility, KPIs, logframe")
-    match_whole = st.checkbox("Match whole words (exact counts)", value=True)
-
-    st.markdown("---")
-    st.subheader("Semantic-ish settings")
-    use_semantic = st.checkbox("Use semantic model if available", value=True)
-    sim_threshold = st.slider("Similarity threshold", 0.10, 0.90, 0.55, 0.01,
-                              help="Higher = stricter match. Only sentences above this are counted.")
-    max_hits_per_doc = st.slider("Max semantic snippets per doc", 1, 10, 3, 1)
+    region_f = st.selectbox("Region", regions, index=(regions.index(prev_region) if prev_region in regions else 0), key="kw_region")
+    year_f   = st.selectbox("Year", years, index=(years.index(prev_year) if prev_year in years else 0), key="kw_year")
 
 def _apply_filters(df_in: pd.DataFrame, region: str, year: str) -> pd.DataFrame:
     out = df_in.copy()
@@ -149,7 +202,6 @@ def split_sentences(text: str) -> List[str]:
 def tri_sentence(sn: List[str], idx: int, max_chars: int = 550) -> str:
     lo = max(0, idx-1); hi = min(len(sn), idx+2)
     snippet = " ".join(sn[lo:hi]).strip()
-    # keep it readable
     return snippet[:max_chars] + ("…" if len(snippet) > max_chars else "")
 
 def vader_sentiment(text: str) -> float:
@@ -182,7 +234,6 @@ def exact_counts_for_doc(text: str, keywords: List[str], whole_word=True) -> Tup
         per_kw[kw_clean] = cnt
         total += cnt
         if cnt > 0:
-            # mark first matching sentence index for snippet
             for i, s in enumerate(sentences):
                 if re.search(pattern, s.lower()):
                     hit_idx.add(i)
@@ -222,7 +273,7 @@ def semantic_counts_for_doc(text: str, keywords: List[str], threshold: float, ma
     else:
         model, model_name = None, None
 
-    # Fallback: if no model, we approximate with lowercase containment (looser than exact)
+    # Fallback: no model → loose substring check
     if model is None:
         text_l = text.lower()
         per_kw = {k.strip(): (1 if k.strip().lower() in text_l else 0) for k in keywords}
@@ -238,15 +289,14 @@ def semantic_counts_for_doc(text: str, keywords: List[str], threshold: float, ma
         snippet = tri_sentence(sentences, idx) if sentences else ""
         return total, per_kw, snippet, vader_sentiment(snippet)
 
-    # True semantic-ish: encode sentences and keyword queries
+    # True semantic-ish
     try:
         S = model.encode(sentences, normalize_embeddings=True)
         queries = [k.strip() for k in keywords if k.strip()]
         if not queries:
             return 0, {}, "", 0.0
         Q = model.encode(queries, normalize_embeddings=True)
-        sims = S @ Q.T  # (num_sentences x num_keywords), cosine because normalized
-        # Count hits per keyword above threshold
+        sims = S @ Q.T  # cosine (normalized)
         per_kw = {}
         hits = []
         for j, kw in enumerate(queries):
@@ -254,21 +304,16 @@ def semantic_counts_for_doc(text: str, keywords: List[str], threshold: float, ma
             per_kw[kw] = int(mask.sum())
             for i in np.where(mask)[0]:
                 hits.append((float(sims[i, j]), i))
-        hits.sort(reverse=True)  # highest similarity first
-        # Build up to max_hits snippets, but return a single joined snippet (readable)
-        chosen = []
-        used = set()
+        hits.sort(reverse=True)
+        chosen, used = [], set()
         for score, i in hits:
-            if i in used:
-                continue
+            if i in used: continue
             chosen.append(tri_sentence(sentences, i))
             used.add(i)
-            if len(chosen) >= max_hits:
-                break
+            if len(chosen) >= max_hits: break
         snippet = " … ".join(chosen) if chosen else ""
         return int(sum(per_kw.values())), per_kw, snippet, vader_sentiment(snippet)
     except Exception:
-        # Very conservative fallback
         text_l = text.lower()
         per_kw = {k.strip(): (1 if k.strip().lower() in text_l else 0) for k in keywords}
         idx = 0
@@ -392,8 +437,8 @@ st.download_button(
 
 # =================== FOOTNOTE ===================
 st.caption(
-    "Notes: Exact counts use regex (whole word optional). "
-    "Semantic-ish counts use sentence embeddings (if available) with a similarity threshold; "
-    "each evidence snippet is a 3-sentence window (hit ± 1). "
+    "Notes: Uploading a CSV here refreshes only this page; navigating between pages does not reset this view. "
+    "Exact counts use regex (whole word optional). Semantic-ish counts use sentence embeddings (if available) "
+    "with a similarity threshold; each evidence snippet is a 3-sentence window (hit ± 1). "
     "Sentiment is proper −1…+1 (VADER or a small fallback lexicon)."
 )
